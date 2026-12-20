@@ -345,8 +345,41 @@ const passwordSalt = Buffer.from(CONFIG.adminSalt, 'hex');
 const expectedPasswordHash = Buffer.from(CONFIG.adminPasswordHash, 'hex');
 const expectedUsername = Buffer.from(CONFIG.adminUsername.toUpperCase(), 'utf8');
 
-function hashPassword(value) {
-  return crypto.scryptSync(String(value), passwordSalt, expectedPasswordHash.length);
+function hashPassword(value, salt = passwordSalt) {
+  return crypto.scryptSync(String(value), salt, expectedPasswordHash.length);
+}
+
+const extraAdmins = String(process.env.TA_STORE_EXTRA_ADMINS || '')
+  .split(/[,\r\n;]+/)
+  .map((entry) => entry.trim())
+  .filter(Boolean)
+  .map((entry) => {
+    const sep = entry.indexOf(':');
+    if (sep <= 0 || sep === entry.length - 1) return null;
+    const username = entry.slice(0, sep).trim().toUpperCase();
+    const password = entry.slice(sep + 1);
+    if (!username || password.length < 6) return null;
+    const salt = crypto.randomBytes(16);
+    return {
+      usernameBuf: Buffer.from(username, 'utf8'),
+      salt,
+      passwordHash: crypto.scryptSync(password, salt, expectedPasswordHash.length)
+    };
+  })
+  .filter(Boolean);
+
+function matchAdminCredentials(suppliedUsername, suppliedPassword) {
+  const userBuf = Buffer.from(suppliedUsername, 'utf8');
+  let matched = false;
+  const primaryUserOk = safeEqual(userBuf, expectedUsername);
+  const primaryPassOk = safeEqual(hashPassword(suppliedPassword, passwordSalt), expectedPasswordHash);
+  if (primaryUserOk && primaryPassOk) matched = true;
+  for (const admin of extraAdmins) {
+    const userOk = safeEqual(userBuf, admin.usernameBuf);
+    const passOk = safeEqual(hashPassword(suppliedPassword, admin.salt), admin.passwordHash);
+    if (userOk && passOk) matched = true;
+  }
+  return matched;
 }
 
 function safeEqual(a, b) {
@@ -1249,9 +1282,8 @@ async function handleApi(req, res, url) {
     const body = await readJson(req);
     const suppliedUsername = typeof body.username === 'string' ? body.username.trim().toUpperCase() : '';
     const suppliedPassword = typeof body.password === 'string' ? body.password : '';
-    const usernameMatches = safeEqual(Buffer.from(suppliedUsername, 'utf8'), expectedUsername);
-    const passwordMatches = safeEqual(hashPassword(suppliedPassword), expectedPasswordHash);
-    if (!usernameMatches || !passwordMatches) {
+    const credentialsMatch = matchAdminCredentials(suppliedUsername, suppliedPassword);
+    if (!credentialsMatch) {
       // Chi tam gioi han khi nhap sai lien tiep; cua so gioi han ngan de tranh khoa oan 15 phut.
       if (!allowRate(loginAttempts, ip, 10, 60 * 1000)) {
         return sendJson(res, 429, { ok: false, error: 'Nhap sai qua nhieu lan. Vui long doi 1 phut roi thu lai.' });
